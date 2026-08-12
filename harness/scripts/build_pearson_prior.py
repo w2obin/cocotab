@@ -95,6 +95,20 @@ def main():
     # P (C x G) one-hot of cluster assignment
     P = np.zeros((C, G), dtype=np.float32)
     P[np.arange(C), gidx] = 1.0
+    # Consensus hypergraph structure (§4.3): inc = P (one-hot incidence), ω_g =
+    # mean within-cluster |r| (j != l), α = inc ω (§4.4 L_struct weight).
+    inc = P.copy()
+    omega = np.zeros(G, dtype=np.float32)
+    for gi in range(G):
+        members = np.where(gidx == gi)[0]
+        if len(members) > 1:
+            sub = A[np.ix_(members, members)].copy()  # |r| block (A = |corr|)
+            np.fill_diagonal(sub, 0.0)
+            omega[gi] = sub.sum() / (len(members) * (len(members) - 1))
+        else:
+            omega[gi] = 0.0
+    alpha = (inc * omega[np.newaxis, :]).sum(axis=1)
+
     # S = P P^T (columns in the same cluster affinity=1), zero diagonal, row-normalise
     S = P @ P.T
     np.fill_diagonal(S, 0.0)
@@ -114,6 +128,8 @@ def main():
 
     os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
     torch.save({"S": torch.from_numpy(S), "g": torch.from_numpy(g),
+                "A": torch.from_numpy(inc), "omega": torch.from_numpy(omega),
+                "alpha": torch.from_numpy(alpha),
                 "col_names": list(feat_cols), "group_names": group_names,
                 "method": "pearson", "n_groups": G}, args.output)
     print(f"[pearson] saved {args.output}: S={S.shape} g=[{g.min():.3f},{g.max():.3f}] mean={g.mean():.3f} "

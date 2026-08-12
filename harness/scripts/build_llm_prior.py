@@ -89,6 +89,25 @@ def main():
     if missing:
         print(f"[llm-prior] WARNING {len(missing)} loader cols not in grouping (g=0.5)", flush=True)
 
+    # Consensus hypergraph structure (paper §4.3): incidence A (one-hot over
+    # each column's primary consensus group) and per-hyperedge ω_g (group-wise
+    # mean pairwise co-grouping); α = A ω feeds L_struct (§4.4).
+    P_pair = P @ P.T
+    has_assign = (P.sum(axis=1) > 0)
+    primary = P.argmax(axis=1)
+    A = np.zeros((C, G), dtype=np.float32)
+    A[np.arange(C)[has_assign], primary[has_assign]] = 1.0
+    omega = np.zeros(G, dtype=np.float32)
+    for gi in range(G):
+        members = np.where(A[:, gi] > 0)[0]
+        if len(members) > 1:
+            sub = P_pair[np.ix_(members, members)].copy()
+            np.fill_diagonal(sub, 0.0)
+            omega[gi] = sub.sum() / (len(members) * (len(members) - 1))
+        else:
+            omega[gi] = 0.0
+    alpha = (A * omega[np.newaxis, :]).sum(axis=1)
+
     S = P @ P.T
     np.fill_diagonal(S, 0.0)
     rs = np.maximum(S.sum(axis=1, keepdims=True), 1e-8)
@@ -98,6 +117,8 @@ def main():
     os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
     n_runs = gj.get("consensus", {}).get("n_runs", "?")
     torch.save({"S": torch.from_numpy(S), "g": torch.from_numpy(gvec),
+                "A": torch.from_numpy(A), "omega": torch.from_numpy(omega),
+                "alpha": torch.from_numpy(alpha),
                 "col_names": list(feat_cols), "group_names": list(gn),
                 "method": "llm", "mode": args.mode, "n_runs": n_runs, "n_groups": G}, args.output)
     sizes = np.bincount(P.argmax(1)).tolist() if (P.sum(1) > 0).any() else []

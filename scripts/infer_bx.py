@@ -227,8 +227,10 @@ def parse_args():
                         "Used for fair 50k stratified test comparison vs in-process baselines.")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--mask_type", type=str, default=None,
-                   choices=["learnable", "adaptive", "one", "direct", "add_raw", "mul_raw", "add_pn", "mul_pn"],
-                   help="Row interaction mask variant (must match training)")
+                   choices=["none", "learnable", "adaptive", "one", "direct", "add_raw", "mul_raw", "add_pn", "mul_pn"],
+                   help="Row interaction mask variant (must match training; 'none' = pass-through with hypergraph-conv hook)")
+    p.add_argument("--no_hyper_conv", action="store_true",
+                   help="Disable §4.4 hypergraph convolution at inference (must match training 'w/o conv')")
     p.add_argument("--mask_embed_dim", type=int, default=32,
                    help="Embedding dim for mask")
     p.add_argument("--mask_topk", type=int, default=3,
@@ -296,15 +298,24 @@ def merge_shards(output_dir, config):
 
 
 def _apply_mask(clf, args, n_features):
-    """Replace clf's row_interactor with MaskedRowInteraction and load checkpoint."""
+    """Replace clf's row_interactor with MaskedRowInteraction and load checkpoint.
+
+    Reconstructs the §4.4 HypergraphConvolution when the checkpoint trained one,
+    so its θ1/2/3 weights and incidence/ω/α buffers reload from state_dict and
+    inference matches training (otherwise the conv would be silently dropped).
+    """
     import torch
     from tabicl._model.masked_interaction import MaskedRowInteraction
+    from tabicl._model.hypergraph_conv import HypergraphConvolution
     from tabicl._model.tabicl import TabICL
 
     print(f"[mask] loading mask variant: type={args.mask_type}", flush=True)
     ckpt_data = torch.load(args.ckpt, map_location="cpu", weights_only=True)
     base_model = TabICL(**ckpt_data["config"])
     N = n_features + base_model.row_interactor.num_cls
+    sd = ckpt_data["state_dict"]
+    has_hg = any(k.startswith("row_interactor.hypergraph_conv.") for k in sd)
+    hg_conv = HypergraphConvolution(base_model.row_interactor.embed_dim) if has_hg else None
     base_model.row_interactor = MaskedRowInteraction(
         base=base_model.row_interactor,
         mask_type=args.mask_type,
@@ -312,8 +323,10 @@ def _apply_mask(clf, args, n_features):
         mask_embed_dim=args.mask_embed_dim,
         mask_topk=getattr(args, 'mask_topk', 3),
         mask_backend=getattr(args, 'mask_backend', 'flex'),
+        hypergraph_conv=hg_conv,
+        use_hypergraph_conv=not getattr(args, 'no_hyper_conv', False),
     )
-    base_model.load_state_dict(ckpt_data["state_dict"], strict=False)
+    base_model.load_state_dict(sd, strict=False)
     base_model.eval()
     clf.model_ = base_model
     clf.model_config_ = ckpt_data["config"]

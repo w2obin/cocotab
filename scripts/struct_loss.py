@@ -32,21 +32,32 @@ class ConsensusGatedStructLoss(nn.Module):
     def __init__(
         self,
         S: Tensor,
-        g: Tensor,
+        g: Tensor = None,
         tau: float = 0.5,
         learnable_trust: bool = True,
         max_rows: int = 512,
+        alpha: Tensor = None,
     ):
         super().__init__()
         self.register_buffer("S", S)
         self.tau = tau
         self.max_rows = max_rows
 
-        g_logits = torch.logit(g.clamp(0.01, 0.99))
-        if learnable_trust:
-            self.trust_logits = nn.Parameter(g_logits)
+        if alpha is not None:
+            # Paper §4.4: fixed per-column structural weight α_j = Σ_g A_jg ω_g.
+            # Takes precedence over the g/learnable-trust path and is not
+            # learnable. Used when the prior carries the consensus hypergraph.
+            self.register_buffer("alpha", alpha.float())
+            self._use_alpha = True
         else:
-            self.register_buffer("trust_logits", g_logits)
+            self._use_alpha = False
+            if g is None:
+                raise ValueError("g is required when alpha is not provided")
+            g_logits = torch.logit(g.clamp(0.01, 0.99))
+            if learnable_trust:
+                self.trust_logits = nn.Parameter(g_logits)
+            else:
+                self.register_buffer("trust_logits", g_logits)
 
     def forward(self, H: Tensor) -> Tensor:
         """Compute structure loss.
@@ -82,11 +93,15 @@ class ConsensusGatedStructLoss(nn.Module):
         S_hat = S_hat.float()
         log_probs = F.log_softmax(S_hat / self.tau, dim=-1)  # (N, C, C)
 
-        w = torch.sigmoid(self.trust_logits)  # (C,)
+        w = self.alpha if self._use_alpha else torch.sigmoid(self.trust_logits)  # (C,)
 
         # Cross-entropy: target distribution S vs model distribution
         ce = -(self.S * log_probs).sum(dim=-1)  # (N, C)
 
-        # Weighted mean: first average over rows, then weight by trust per column
+        # Weighted mean over rows then columns. The outer .mean() over columns
+        # introduces a 1/C factor vs the paper's literal Σ_j (§4.4); the
+        # per-column weighting (α or g) and gradient direction are preserved,
+        # so λ absorbs the constant. Reported λ values use this 1/C-normalized
+        # scale.
         loss = (w * ce.mean(dim=0)).mean()
         return loss

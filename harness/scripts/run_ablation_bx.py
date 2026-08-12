@@ -110,7 +110,7 @@ def _write_shadow_test(dataset, n, seed=0):
 
 def _run_train(dataset, shadow_dir, ctx, epochs, prior_path, work_dir,
                mask_type, mask_embed_dim, mask_topk, lambda_max, lambda_schedule,
-               tau, struct_max_rows, struct_mode):
+               tau, struct_max_rows, struct_mode, no_conv=False):
     """Invoke finetune_struct.py in-process (monkey-patch DATASET_CONFIGS dir)."""
     if PPU_SRC not in sys.path: sys.path.insert(0, PPU_SRC)
     if PPU_SCRIPTS not in sys.path: sys.path.insert(0, PPU_SCRIPTS)
@@ -129,6 +129,8 @@ def _run_train(dataset, shadow_dir, ctx, epochs, prior_path, work_dir,
     if mask_type and mask_type != "none":
         argv += ["--mask_type", mask_type, "--mask_embed_dim", str(mask_embed_dim),
                  "--mask_topk", str(mask_topk)]
+    if no_conv:
+        argv += ["--no_hyper_conv"]
     sys.argv = argv
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     import torch
@@ -158,25 +160,31 @@ def _strip_struct_params(infer_ckpt):
     sd = {k: v for k, v in sd.items()
           if not (k == "struct_trust_logits"
                   or k.startswith("row_interactor.col_embed")
-                  or k.startswith("row_interactor.mask"))}
+                  or k.startswith("row_interactor.mask")
+                  or k.startswith("row_interactor.hypergraph_conv"))}
     ck["state_dict"] = sd
     torch.save(ck, cleaned)
     return cleaned
 
 
 def _run_infer(dataset, infer_ckpt, work_dir, ctx, mask_type, mask_embed_dim, mask_topk,
-               test_csv_override, seed=0):
+               test_csv_override, seed=0, no_conv=False):
     env = dict(os.environ, PYTHONPATH=PPU_SRC + (":" + os.environ["PYTHONPATH"] if os.environ.get("PYTHONPATH") else ""))
-    # w/o-adp: plain model — clean struct/mask params so the strict loader accepts it
-    if mask_type in (None, "none"):
+    # legacy plain-ckpt path (mask_type None): clean stray struct/mask params so
+    # the strict loader accepts it. mask_type="none" now routes through
+    # MaskedRowInteraction (infer_bx --mask_type none), which reloads the
+    # hypergraph-conv θ via state_dict — no stripping needed.
+    if mask_type is None:
         infer_ckpt = _strip_struct_params(infer_ckpt)
     cmd = [sys.executable, f"{PPU_SCRIPTS}/infer_bx.py",
            "--dataset", dataset, "--ckpt", infer_ckpt, "--output_dir", work_dir,
            "--n_estimators", "4", "--chunk_size", "50000", "--seed", str(seed),
            "--max_ctx_size", str(ctx), "--ctx_sample", "random"]
-    if mask_type and mask_type != "none":
+    if mask_type is not None:
         cmd += ["--mask_type", mask_type, "--mask_embed_dim", str(mask_embed_dim),
                 "--mask_topk", str(mask_topk)]
+    if no_conv:
+        cmd += ["--no_hyper_conv"]
     if test_csv_override:
         cmd += ["--test_csv_override", test_csv_override]
     # clear stale shards
@@ -229,6 +237,8 @@ def main():
     ap.add_argument("--tau", type=float, default=0.5)
     ap.add_argument("--prior-path", default=None,
                     help="override prior .pt (default prior_talent/bx_<ds>.pt; set for statistic/single)")
+    ap.add_argument("--no-conv", action="store_true",
+                    help="Disable §4.4 hypergraph convolution (ablation 'w/o conv')")
     args = ap.parse_args()
 
     os.makedirs(args.outdir, exist_ok=True)
@@ -244,7 +254,7 @@ def main():
         train_wall, train_peak = _run_train(args.dataset, shadow_dir, args.ctx, args.epochs, prior_path, work_dir,
                                             args.mask_type, args.mask_embed_dim, args.mask_topk,
                                             args.lambda_max, args.lambda_schedule, args.tau,
-                                            args.struct_max_rows, args.struct_mode)
+                                            args.struct_max_rows, args.struct_mode, args.no_conv)
 
     best_ckpt = os.path.join(work_dir, "best.ckpt")
     infer_ckpt = best_ckpt if os.path.exists(best_ckpt) else TABICL_CKPT
@@ -264,7 +274,7 @@ def main():
         test_override_csv = _write_shadow_test(args.dataset, args.test_subsample, args.seed)
     infer_wall, infer_peak = _run_infer(args.dataset, infer_ckpt, work_dir, args.ctx,
                                         args.mask_type, args.mask_embed_dim, args.mask_topk,
-                                        test_override_csv, args.seed)
+                                        test_override_csv, args.seed, args.no_conv)
     mpath = os.path.join(work_dir, "metrics.json")
     m = json.load(open(mpath))
     auc = float(m["metrics"]["roc_auc"]); acc = float(m["metrics"]["accuracy"])

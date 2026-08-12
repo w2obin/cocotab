@@ -51,6 +51,8 @@ class MaskedRowInteraction(RowInteraction):
         mask_embed_dim: int = 32,
         mask_topk: int = 3,
         mask_backend: str = "flex",
+        hypergraph_conv=None,
+        use_hypergraph_conv: bool = True,
     ) -> None:
         nn.Module.__init__(self)
 
@@ -73,6 +75,11 @@ class MaskedRowInteraction(RowInteraction):
         # "eager" = plain scaled_dot_product_attention with a materialised
         # (B,H,T,T) additive/multiplicative bias — slower but bug-free.
         self.mask_backend = mask_backend
+        # HypergraphConvolution (paper §4.4). None or use_hypergraph_conv=False
+        # (ablation "w/o conv") disables higher-order convolution; the model
+        # then falls back to struct-loss-only behaviour over R^L.
+        self.hypergraph_conv = hypergraph_conv
+        self.use_hypergraph_conv = use_hypergraph_conv
 
         if mask_type == "learnable":
             self.mask_logits = nn.Parameter(torch.zeros(num_positions, num_positions))
@@ -92,6 +99,13 @@ class MaskedRowInteraction(RowInteraction):
     # ------------------------------------------------------------------
 
     def _compute_mask(self, seq_len: int) -> Tensor:
+        if self.mask_type == "none":
+            # pass-through: a zero additive bias is standard attention. Used by
+            # the "w/o adp" ablation and by struct-loss-only runs that still go
+            # through MaskedRowInteraction to keep the hypergraph-conv hook.
+            ref = self.cls_tokens
+            return torch.zeros(seq_len, seq_len, device=ref.device, dtype=ref.dtype)
+
         if self.mask_type == "learnable":
             return self.mask_logits[:seq_len, :seq_len]
 
@@ -352,6 +366,11 @@ class MaskedRowInteraction(RowInteraction):
         HC = embeddings.shape[-2]
         mask = self._compute_mask(HC)
 
+        # C_j (R^0): intra-column column representation captured before the
+        # inter-column self-attention blocks (paper Eq.4, input to §4.4 conv).
+        # _run_block returns a new tensor, so this view stays blocks-stable.
+        C0 = embeddings[..., self.num_cls:, :]
+
         # All mask types now use flex_attention — no need for chunking
         # since flex_attention is O(N) memory like FlashAttention.
         for block in self.tf_row.blocks[:-1]:
@@ -364,20 +383,35 @@ class MaskedRowInteraction(RowInteraction):
             else:
                 embeddings = self._run_block(block, embeddings, mask, key_mask, rope)
 
-        # Save mask-influenced column representations (CLS tokens removed) for
-        # the consensus-gated struct loss. Captured at the same point as the
-        # original RowInteraction hook: after blocks[:-1], before cross-attn.
-        # Only meaningful when recompute=False (gradient must flow through it).
-        self._col_repr = embeddings[..., self.num_cls:, :]
+        # R^L: column representation after the inter-column self-attention blocks.
+        R_L_col = embeddings[..., self.num_cls:, :]
+
+        # §4.4 hypergraph convolution + merge: R̄_j = C'_j + R^L_j. When no
+        # hypergraph module is attached or use_hypergraph_conv is False
+        # (ablation "w/o conv"), this returns R^L unchanged.
+        if self.hypergraph_conv is not None:
+            R_bar_col = self.hypergraph_conv(C0, R_L_col, no_conv=not self.use_hypergraph_conv)
+        else:
+            R_bar_col = R_L_col
+
+        # Column representations (possibly hypergraph-enhanced) for the
+        # consensus-gated struct loss. With use_reentrant=False (the default
+        # checkpoint mode) the gradient flows back through R_bar_col into the
+        # self-attention blocks and the hypergraph θ.
+        self._col_repr = R_bar_col
 
         last_block = self.tf_row.blocks[-1]
         cls_mask = mask[:self.num_cls, :]
+        # Cross-attention: q = CLS tokens, kv = [CLS(R^L), R̄(columns)]. The
+        # column part of kv is the hypergraph-enhanced R̄ (§4.4), so the [CLS]
+        # aggregation consumes higher-order-correlated column representations.
+        kv_emb = torch.cat([embeddings[..., :self.num_cls, :], R_bar_col], dim=-2)
         if self.recompute:
             cls_outputs = checkpoint(
                 self._run_block_cross,
                 last_block,
                 embeddings[..., :self.num_cls, :],
-                embeddings,
+                kv_emb,
                 cls_mask, key_mask, rope,
                 use_reentrant=False,
             )
@@ -385,7 +419,7 @@ class MaskedRowInteraction(RowInteraction):
             cls_outputs = self._run_block_cross(
                 last_block,
                 embeddings[..., :self.num_cls, :],
-                embeddings,
+                kv_emb,
                 cls_mask, key_mask, rope,
             )
 

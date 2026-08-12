@@ -37,13 +37,14 @@ DRIVER = os.path.join(REPO, "cocotab_harness", "scripts", "run_ablation_bx.py")
 # variant -> (mask_type, lambda_max, prior_suffix)
 # prior_suffix in {consensus, single, pearson}; CoCoTab/none/one/direct/wo_hyper use consensus
 VARIANTS = {
-    "wo_adp":    ("none",   0.003, "consensus"),
-    "one":       ("one",    0.003, "consensus"),
-    "direct":    ("direct", 0.003, "consensus"),
-    "wo_hyper":  ("add_raw", 0.0,  "consensus"),
-    "statistic": ("add_raw", 0.003, "pearson"),
-    "single":    ("add_raw", 0.003, "single"),
-    "cocotab":   ("add_raw", 0.003, "consensus"),
+    "wo_adp":    ("none",   0.003, "consensus", False),
+    "one":       ("one",    0.003, "consensus", False),
+    "direct":    ("direct", 0.003, "consensus", False),
+    "wo_hyper":  ("add_raw", 0.0,  "consensus", False),
+    "wo_conv":   ("add_raw", 0.003, "consensus", True),   # §4.4 hypergraph conv off, struct loss on
+    "statistic": ("add_raw", 0.003, "pearson",   False),
+    "single":    ("add_raw", 0.003, "single",    False),
+    "cocotab":   ("add_raw", 0.003, "consensus", False),
 }
 # insurance datasets shown in the table rows: Pet Health (chongwu), Long-Term (changqi)
 DATASETS = ["chongwu", "changqi"]
@@ -55,11 +56,12 @@ TEST_SUB = 50000
 def cell_jobs():
     jobs = []
     for ds in DATASETS:
-        for v, (mt, lam, psuf) in VARIANTS.items():
+        for v, (mt, lam, psuf, no_conv) in VARIANTS.items():
             prior = os.path.join(PRIOR_DIR, f"bx_{ds}_{psuf}.pt")
             tag = f"tab5_{v}_{ds}"
             jobs.append({"tag": tag, "variant": v, "dataset": ds,
-                         "mask_type": mt, "lambda_max": lam, "prior": prior})
+                         "mask_type": mt, "lambda_max": lam, "prior": prior,
+                         "no_conv": no_conv})
     return jobs
 
 
@@ -76,7 +78,7 @@ def main():
     print(f"[tab5-launch] rank {args.rank}/{args.world_size}: {len(mine)} jobs "
           f"(of {len(jobs)} total insurance cells)", flush=True)
     for j in mine:
-        print(f"  - {j['tag']} (mask={j['mask_type']} λ={j['lambda_max']} prior={os.path.basename(j['prior'])})", flush=True)
+        print(f"  - {j['tag']} (mask={j['mask_type']} λ={j['lambda_max']} prior={os.path.basename(j['prior'])} no_conv={j['no_conv']})", flush=True)
 
     if args.dry_run:
         return
@@ -91,6 +93,8 @@ def main():
                "--outdir", OUT, "--test-subsample", str(TEST_SUB), "--struct-mode", "row",
                "--mask-type", j["mask_type"], "--lambda-max", str(j["lambda_max"]),
                "--prior-path", j["prior"]]
+        if j["no_conv"]:
+            cmd += ["--no-conv"]
         env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(args.rank), PYTHONPATH=PPU_SRC)
         print(f"[tab5-launch] RUN {j['tag']} on GPU {args.rank}", flush=True)
         r = subprocess.run(cmd, env=env)

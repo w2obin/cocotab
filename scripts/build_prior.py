@@ -74,6 +74,26 @@ def main():
         if len(missing) <= 10:
             print(f"        {missing}")
 
+    # Consensus hypergraph structure (paper §4.3): incidence A (one-hot over
+    # each column's primary consensus group) and per-hyperedge weight ω_g
+    # (group-wise mean pairwise co-grouping ω_g = ⟨G_jl⟩ over j,l∈G_g, j≠l);
+    # α = A ω feeds L_struct (§4.4).
+    P_pair = P @ P.T
+    has_assign = (P.sum(axis=1) > 0)
+    primary = P.argmax(axis=1)
+    A = np.zeros((C, G), dtype=np.float32)
+    A[np.arange(C)[has_assign], primary[has_assign]] = 1.0
+    omega = np.zeros(G, dtype=np.float32)
+    for gi in range(G):
+        members = np.where(A[:, gi] > 0)[0]
+        if len(members) > 1:
+            sub = P_pair[np.ix_(members, members)].copy()
+            np.fill_diagonal(sub, 0.0)  # j != l
+            omega[gi] = sub.sum() / (len(members) * (len(members) - 1))
+        else:
+            omega[gi] = 0.0
+    alpha = (A * omega[np.newaxis, :]).sum(axis=1)
+
     # 4. Compute S = P @ P^T, zero diagonal, row-normalize
     S = P @ P.T  # (C, C)
     np.fill_diagonal(S, 0.0)
@@ -89,8 +109,12 @@ def main():
 
     S_tensor = torch.from_numpy(S)
     g_tensor = torch.from_numpy(g)
+    A_tensor = torch.from_numpy(A)
+    omega_tensor = torch.from_numpy(omega)
+    alpha_tensor = torch.from_numpy(alpha)
 
     print(f"[prior] S shape: {S_tensor.shape}")
+    print(f"[prior] A shape: {A_tensor.shape} omega=[{omega_tensor.min():.3f},{omega_tensor.max():.3f}] alpha_mean={alpha_tensor.mean():.4f}")
     print(f"[prior] g range: [{g_tensor.min():.4f}, {g_tensor.max():.4f}], mean={g_tensor.mean():.4f}")
     print(f"[prior] S row sums: min={S_tensor.sum(1).min():.6f}, max={S_tensor.sum(1).max():.6f}")
 
@@ -99,6 +123,9 @@ def main():
     torch.save({
         "S": S_tensor,
         "g": g_tensor,
+        "A": A_tensor,
+        "omega": omega_tensor,
+        "alpha": alpha_tensor,
         "col_names": feat_cols,
         "group_names": group_names,
     }, output_path)

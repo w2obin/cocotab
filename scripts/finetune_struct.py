@@ -44,6 +44,7 @@ from tabicl._sklearn.preprocessing import UniqueFeatureFilter
 UniqueFeatureFilter.__init__ = lambda self, threshold=0: setattr(self, 'threshold', 0)
 
 from struct_loss import ConsensusGatedStructLoss
+from tabicl._model.hypergraph_conv import HypergraphConvolution
 
 CKPT_PATH = "/mnt/aifordata-p/common/aifordata/340109/checkpoint/tabicl-checkpoint/tabicl-classifier-v2-20260212.ckpt"
 SEED = 0
@@ -113,8 +114,8 @@ def parse_args():
                    help="Max rows sampled for struct loss (memory control)")
     # Attention mask params (combine struct loss with MaskedRowInteraction)
     p.add_argument("--mask_type", type=str, default=None,
-                   choices=["learnable", "adaptive", "one", "direct", "add_raw", "mul_raw", "add_pn", "mul_pn"],
-                   help="Row interaction mask variant (None = struct loss only / w/o-adp)")
+                   choices=["none", "learnable", "adaptive", "one", "direct", "add_raw", "mul_raw", "add_pn", "mul_pn"],
+                   help="Row interaction mask variant ('none'=pass-through/struct-only; None defaults to 'none')")
     p.add_argument("--mask_embed_dim", type=int, default=32,
                    help="Embedding dim for mask")
     p.add_argument("--mask_topk", type=int, default=3,
@@ -131,6 +132,8 @@ def parse_args():
                    help="Stage-1 add_pn CE checkpoint to warm-start row+mask weights")
     p.add_argument("--freeze_mask", action="store_true",
                    help="Freeze col_embed1/2 + mask_temp (Plan I: struct cannot touch the mask)")
+    p.add_argument("--no_hyper_conv", action="store_true",
+                   help="Disable §4.4 hypergraph convolution (ablation 'w/o conv'); struct loss still applies to R^L")
     return p.parse_args()
 
 
@@ -261,7 +264,14 @@ def compute_lambda(step: int, total_steps: int, lambda_max: float, schedule: str
 
 
 def patch_aggregate_embeddings(model):
-    """Replace _aggregate_embeddings to save column representations."""
+    """Legacy: save column representations for the struct loss.
+
+    Used only by harness/scripts/finetune_struct_native.py (a struct-loss-only
+    trainer that does not wrap MaskedRowInteraction). The main finetune_struct
+    path uses MaskedRowInteraction, which saves _col_repr (possibly hypergraph-
+    enhanced) internally. Kept for backward compatibility; not invoked by the
+    main trainer.
+    """
     ri = model.row_interactor
     assert not ri.recompute, "Struct loss hook does not support gradient checkpointing"
 
@@ -308,8 +318,14 @@ def main():
     prior = torch.load(args.prior_path, map_location="cpu")
     S = prior["S"]
     g = prior["g"]
+    A = prior.get("A", None)
+    omega = prior.get("omega", None)
+    alpha = prior.get("alpha", None)
+    has_hypergraph = (A is not None and omega is not None)
+    use_hypergraph = has_hypergraph and not args.no_hyper_conv
     if is_main:
-        print(f"[struct] Prior loaded: S={S.shape}, g=[{g.min():.3f}, {g.max():.3f}]", flush=True)
+        print(f"[struct] Prior loaded: S={S.shape}, g=[{g.min():.3f}, {g.max():.3f}], "
+              f"hypergraph_conv={'ON' if use_hypergraph else 'OFF'}", flush=True)
 
     # Estimate total steps for lambda schedule
     chunks_per_epoch = max(1, count_chunks(len(X_train), args.max_data_size))
@@ -317,12 +333,16 @@ def main():
     if is_main:
         print(f"[struct] total_steps={total_steps} ({chunks_per_epoch} chunks/epoch × {args.epochs} epochs)", flush=True)
 
-    # Build struct loss module
+    # Build struct loss module. When the prior carries the consensus hypergraph
+    # (alpha), use the fixed §4.4 structural weight α = A ω; otherwise fall back
+    # to the per-column g / learnable-trust path.
+    use_alpha = alpha is not None
     struct_loss_module = ConsensusGatedStructLoss(
-        S=S, g=g,
+        S=S, g=g if not use_alpha else None,
         tau=args.tau,
         learnable_trust=args.learnable_trust,
         max_rows=args.struct_max_rows,
+        alpha=alpha,
     )
 
     # Build classifier
@@ -405,46 +425,57 @@ def main():
 
     def _patched_load(device):
         _original_load(device)
-        # Expose mask-influenced column representations (_col_repr) for struct
-        # loss. Two paths produce the same attribute:
-        #   - mask_type set : wrap row_interactor with MaskedRowInteraction,
-        #                     which now saves _col_repr internally.
-        #   - mask_type None: monkey-patch _aggregate_embeddings to save it.
-        if args.mask_type is not None:
-            from tabicl._model.masked_interaction import MaskedRowInteraction
-            N = n_features + clf.model_.row_interactor.num_cls
-            clf.model_.row_interactor = MaskedRowInteraction(
-                base=clf.model_.row_interactor,
-                mask_type=args.mask_type,
-                num_positions=N,
-                mask_embed_dim=args.mask_embed_dim,
-                mask_topk=args.mask_topk,
-                mask_backend=args.mask_backend,
-            )
-            if is_main:
-                print(f"[mask] type={args.mask_type} N={N} embed_dim={args.mask_embed_dim} "
-                      f"topk={args.mask_topk}", flush=True)
+        # Always wrap row_interactor with MaskedRowInteraction so the §4.4
+        # hypergraph-conv hook is available. mask_type="none" is a pass-through
+        # (zero additive bias) for struct-loss-only / w/o-adp variants; the
+        # explicit mask types add the adaptive-graph bias. This replaces the
+        # old patch_aggregate_embeddings monkey-patch.
+        from tabicl._model.masked_interaction import MaskedRowInteraction
+        N = n_features + clf.model_.row_interactor.num_cls
+        effective_mask = args.mask_type if args.mask_type is not None else "none"
+        hg_conv = None
+        if has_hypergraph and not args.no_hyper_conv:
+            # Build the §4.4 convolution only when the prior carries the
+            # consensus structure AND it is not disabled. Under --no_hyper_conv
+            # we leave hg_conv=None so no θ parameters register (avoids dead
+            # params under DDP static_graph and untrained-θ in the checkpoint).
+            hg_conv = HypergraphConvolution(clf.model_.row_interactor.embed_dim)
+            hg_conv.set_structure(A, omega)
+        clf.model_.row_interactor = MaskedRowInteraction(
+            base=clf.model_.row_interactor,
+            mask_type=effective_mask,
+            num_positions=N,
+            mask_embed_dim=args.mask_embed_dim,
+            mask_topk=args.mask_topk,
+            mask_backend=args.mask_backend,
+            hypergraph_conv=hg_conv,
+            use_hypergraph_conv=not args.no_hyper_conv,
+        )
+        if is_main:
+            hg_state = "ON" if (hg_conv is not None and not args.no_hyper_conv) else "OFF"
+            print(f"[mask] type={effective_mask} N={N} embed_dim={args.mask_embed_dim} "
+                  f"topk={args.mask_topk} hypergraph_conv={hg_state}", flush=True)
 
-            # Plan I warm-start: load stage-1 (CE-only add_pn) weights into the
-            # wrapped model so we start from the CE-optimal mask + row blocks.
-            if args.init_mask_ckpt is not None:
-                ck = torch.load(args.init_mask_ckpt, map_location=device, weights_only=False)
-                sd = ck["state_dict"] if "state_dict" in ck else ck
-                missing, unexpected = clf.model_.load_state_dict(sd, strict=False)
-                if is_main:
-                    mask_loaded = [k for k in sd if k in MASK_PARAM_NAMES]
-                    print(f"[init] warm-started from {args.init_mask_ckpt}: "
-                          f"mask params loaded={mask_loaded}, "
-                          f"missing={len(missing)} unexpected={len(unexpected)}", flush=True)
-        else:
-            patch_aggregate_embeddings(clf.model_)
+        # Plan I warm-start: load stage-1 (CE-only add_pn) weights into the
+        # wrapped model so we start from the CE-optimal mask + row blocks.
+        if args.init_mask_ckpt is not None:
+            ck = torch.load(args.init_mask_ckpt, map_location=device, weights_only=False)
+            sd = ck["state_dict"] if "state_dict" in ck else ck
+            missing, unexpected = clf.model_.load_state_dict(sd, strict=False)
+            if is_main:
+                mask_loaded = [k for k in sd if k in MASK_PARAM_NAMES]
+                print(f"[init] warm-started from {args.init_mask_ckpt}: "
+                      f"mask params loaded={mask_loaded}, "
+                      f"missing={len(missing)} unexpected={len(unexpected)}", flush=True)
         # Register trust_logits on model for DDP sync + optimizer inclusion
-        if args.learnable_trust:
+        # (only on the g/learnable-trust path; the alpha path uses fixed α).
+        if not use_alpha and args.learnable_trust:
             clf.model_.register_parameter("struct_trust_logits", struct_loss_module.trust_logits)
-        # Move struct loss buffers to device
+        # Move struct loss buffers/params to device
         struct_loss_module.to(device)
         if is_main:
-            print("[struct] Hook installed, trust_logits registered on model", flush=True)
+            print("[struct] Hook installed; trust_logits registered on model" if not use_alpha
+                  else "[struct] Hook installed; using fixed α (no trust_logits)", flush=True)
 
     clf._load_pretrained = _patched_load
 
@@ -468,7 +499,8 @@ def main():
         total_loss = ce_loss + lam * l_struct
 
         if is_main and step_counter[0] % 10 == 0:
-            w = torch.sigmoid(struct_loss_module.trust_logits)
+            w = (struct_loss_module.alpha if struct_loss_module._use_alpha
+                 else torch.sigmoid(struct_loss_module.trust_logits))
             print(f"  [step={step_counter[0]}] ce={ce_loss.item():.4f} struct={l_struct.item():.4f} "
                   f"λ={lam:.4f} λ*s={lam*l_struct.item():.4f} "
                   f"w=[{w.min().item():.3f},{w.max().item():.3f}]", flush=True)
@@ -485,7 +517,8 @@ def main():
     if is_main:
         print(f"[struct] Done. Checkpoint: {output_dir / 'best.ckpt'}", flush=True)
         # Print final trust weights summary
-        w = torch.sigmoid(struct_loss_module.trust_logits).detach().cpu()
+        w = (struct_loss_module.alpha if struct_loss_module._use_alpha
+             else torch.sigmoid(struct_loss_module.trust_logits)).detach().cpu()
         low_trust = (w < 0.5).sum().item()
         print(f"[struct] Final trust: min={w.min():.3f} max={w.max():.3f} "
               f"mean={w.mean():.3f} low(<0.5)={low_trust}/{len(w)}", flush=True)
